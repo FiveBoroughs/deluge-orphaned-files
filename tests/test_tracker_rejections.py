@@ -123,6 +123,17 @@ def test_discovery_matches_only_exact_terminal_replies_and_actual_seeds(tmp_path
             _hash(21): _status(["Unregistered torrent"]),
             _hash(22): SECRET,
             SECRET: _status(),
+            _hash(23): _status("Error: Unregistered torrent: supprime ou introuvable sur V3X"),
+            _hash(24): _status("Error: torrent introuvable"),
+            _hash(25): _status("Error: Torrent removed: does not follow the site rules"),
+            _hash(26): _status("Error: Torrent does not exist on this tracker."),
+            _hash(27): _status("Error: Torrent is not authorized for use on this tracker."),
+            _hash(28): _status("Error: Torrent does not exist on this tracker"),
+            _hash(29): _status("Error: Torrent is not authorized for use on this tracker. (retry later)"),
+            _hash(30): _status("Error: Unregistered torrent: supprime ou introuvable sur OTHER"),
+            _hash(31): _status("Error: Cross-Seed : va boire ton café, ça débute pas avant le 29/11/2026 à 16:04 UTC."),
+            _hash(32): _status("Error: Connection refused"),
+            _hash(33): _status("Error: Host not found (authoritative)"),
         }
     )
 
@@ -132,6 +143,11 @@ def test_discovery_matches_only_exact_terminal_replies_and_actual_seeds(tmp_path
         (HASH, REPLY, DUE_TEXT),
         (_hash(2), "Torrent removed by its uploader", DUE_TEXT),
         (_hash(3), "Torrent has been deleted.", DUE_TEXT),
+        (_hash(23), "Unregistered torrent: supprime ou introuvable sur V3X", DUE_TEXT),
+        (_hash(24), "Torrent introuvable", DUE_TEXT),
+        (_hash(25), "Torrent removed: does not follow the site rules", DUE_TEXT),
+        (_hash(26), "Torrent does not exist on this tracker.", DUE_TEXT),
+        (_hash(27), "Torrent is not authorized for use on this tracker.", DUE_TEXT),
     ]
     assert deluge.calls == [("discover",)]
     assert SECRET not in "".join(logs)

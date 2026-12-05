@@ -35,8 +35,13 @@ _TERMINAL_REPLIES = {
     reply.casefold(): reply
     for reply in (
         "Unregistered torrent",
+        "Unregistered torrent: supprime ou introuvable sur V3X",
+        "Torrent introuvable",
         "Torrent removed by its uploader",
+        "Torrent removed: does not follow the site rules",
         "Torrent has been deleted.",
+        "Torrent does not exist on this tracker.",
+        "Torrent is not authorized for use on this tracker.",
     )
 }
 _INFOHASH = re.compile(r"[0-9a-fA-F]{40}")
