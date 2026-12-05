@@ -60,7 +60,7 @@ No changes are made to Deluge's configuration, not files are deleted.
 
 ## Prerequisites
 
-- Python 3.10 or higher
+- Python 3.11 to 3.15 (CI tests each minor version; the Docker image uses Python 3.12)
 - Deluge torrent client
 - Read access to Deluge state and download directories
 - Read access to media directory
@@ -91,7 +91,7 @@ docker run -v /mnt/tank/data/orphaned_files.json:/app/orphaned_files.json \
 ```bash
 git clone https://github.com/fiveboroughs/deluge-orphaned-files.git
 cd deluge-orphaned-files
-pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.txt
 ```
 
 ## Configuration
@@ -407,4 +407,16 @@ Common issues and solutions:
 
 GitHub Actions versions and their resolved commits are tracked in `.github/workflows/actions.lock`. Run `gh actions-lock` after editing workflow dependencies. Dependabot checks weekly and updates the lockfile in its PRs.
 
-CI runs the Python tests and builds and smoke-tests the Docker image on pull requests and pushes to `main`. On `main`, the publish job pushes the tested OCI image to GHCR under both `latest` and the commit SHA.
+CI runs the Python tests and builds the Docker image on pull requests and pushes to `main`. The smoke tests check the container entrypoint and confirm that Docker reports the image unhealthy after two recorded scheduler failures. On `main`, the publish job pushes the tested OCI image to GHCR under both `latest` and the commit SHA.
+
+## Python dependencies
+
+`requirements.in` lists the direct runtime dependencies. `requirements.txt` is generated from it with uv, pins transitive dependencies, and includes hashes. CI and the Docker image install `requirements.txt`; development tools are kept separate.
+
+To regenerate it:
+
+```bash
+uv pip compile --universal --python-version 3.11 --generate-hashes --only-binary=:all: requirements.in -o requirements.txt
+```
+
+To refresh existing pins, add `--upgrade`.

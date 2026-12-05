@@ -10,13 +10,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install build deps required for xxhash / other wheels
-RUN apt-get update && apt-get install -y --no-install-recommends gcc && rm -rf /var/lib/apt/lists/*
-
 # --- Python dependencies -----------------------------------------------------
 # Copy separately to leverage Docker layer cache when only source changes
 COPY requirements.txt ./
-RUN python -m pip install --upgrade pip && pip install -r requirements.txt
+RUN python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
 
 # --- Application source ------------------------------------------------------
 COPY deluge_orphaned_files ./deluge_orphaned_files

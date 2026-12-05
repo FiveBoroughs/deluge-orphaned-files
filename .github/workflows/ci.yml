@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -32,7 +32,9 @@ jobs:
           python -m pip install --upgrade pip
           # Black is pinned below 26: the 26.0 stable style collapses `f("""…""")` call
           # wrapping, which reformats six files this repo formatted under 25.x.
-          pip install -r requirements.txt "black<26" flake8 pytest
+          python -m pip install "black<26" flake8 pytest
+          python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
+          python -m pip check
 
       - name: Black format check (line length 200)
         run: black --check --line-length 200 .
@@ -71,6 +73,38 @@ jobs:
           code=0
           docker run --rm --network none -e CRON_SCHEDULE=invalid deluge-orphaned-files:ci --help || code=$?
           test "$code" -eq 2
+
+      - name: Smoke-test the image healthcheck
+        shell: bash
+        run: |
+          # Keep the container running without starting a scan. Docker must use the image's own probe.
+          container=$(docker run --detach --network none --entrypoint sleep \
+            --health-interval 1s --health-start-interval 1s --health-retries 1 \
+            -e HEARTBEAT_PATH=/tmp/ci-heartbeat -e STATUS_PATH=/tmp/ci-status.json \
+            deluge-orphaned-files:ci 60)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+
+          wait_for_health() {
+            local expected=$1 status
+            for _ in {1..20}; do
+              status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$container")
+              if [[ -z "$status" || "$status" == "$expected" ]]; then
+                break
+              fi
+              sleep 1
+            done
+            if [[ "$status" != "$expected" ]]; then
+              echo "Expected $expected, got ${status:-no healthcheck}" >&2
+              docker inspect --format '{{json .State.Health}}' "$container" >&2
+              return 1
+            fi
+            echo "Container is $status"
+          }
+
+          docker exec "$container" sh -c 'touch "$HEARTBEAT_PATH"'
+          wait_for_health healthy
+          printf '%s\n' '{"consecutive_failures":2}' | docker exec -i "$container" sh -c 'cat > "$STATUS_PATH"'
+          wait_for_health unhealthy
 
       - name: Save the tested OCI image for publishing
         if: github.event_name == 'push'
