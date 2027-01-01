@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ import sqlite3
 from loguru import logger
 from pydantic import ValidationError
 
-from typing import List, Dict, Any, Tuple
+from typing import Callable, List, Dict, Any, Optional, Tuple
 
 from .settings import AppConfig, load_config
 from .scanning.file_scanner import (
@@ -24,7 +25,9 @@ from .scanning.file_scanner import (
     save_hash_cache,
 )
 from .logic.orphan_finder import InodePreflightError, compute_orphans
-from .logic.autoremove import process_autoremove_labeling
+from .logic.autoremove import Retirement, assess_retirement, process_autoremove_labeling
+from .logic.content_index import ContentIndexError, LibraryIndex, TorrentContent, load_library_index, load_torrent_contents
+from .logic.library_duplicates import run_library_duplicates
 from .logic.missing_payloads import reconcile_missing_payloads
 from .logic.stuck_repair import run_stuck_repair
 from .logic.tracker_rejections import run_tracker_rejections
@@ -100,10 +103,10 @@ def print_loaded_env_vars(cfg: AppConfig) -> None:
     for key, value in cfg.model_dump(mode="python", exclude_defaults=False).items():  # type: ignore[arg-type]
         if value is None:
             display = "NOT SET"
-        elif any(s in key.lower() for s in ("password", "token", "secret")):
+        elif any(s in key.lower() for s in ("password", "token", "secret", "api_key")):
             display = "***"
         else:
-            display = str(value)
+            display = re.sub(r"//[^/@]*@", "//***@", str(value))  # credentials embedded in a URL
         masked[key] = display
 
     print("\nLoaded configuration (masked):")
@@ -1297,10 +1300,36 @@ def _process_deletion_cycle(*, force_delete: bool, db_path: Path, torrent_base_f
 # Old process_autoremove_labeling function removed - now using modular version from logic/autoremove.py
 
 
+def _relabel_blocker(
+    contents: Dict[str, TorrentContent],
+    library: LibraryIndex,
+    target_label: str,
+) -> Callable[[str], Optional[Tuple[str, str]]]:
+    """Build the check run before each due relabel, against the inventory read in this run.
+
+    The returned function gives None when the label may be applied, ("cancel", reason) when it must not be,
+    and ("hold", reason) when the evidence is incomplete and the relabel waits for a later run.
+    """
+
+    def blocker(torrent_id: str) -> Optional[Tuple[str, str]]:
+        content = contents.get(torrent_id)
+        if content is None:
+            return ("cancel", "no longer exists in Deluge")
+        if content.label.lower().startswith(target_label.lower()):
+            return ("cancel", "already labelled")
+        retirement, reason = assess_retirement(content, library)
+        if retirement is Retirement.READY:
+            return None
+        return ("cancel" if retirement is Retirement.IN_LIBRARY else "hold", reason)
+
+    return blocker
+
+
 def execute_pending_actions(
     db_path: Path,
     client: "DelugeRPCClient",
     dry_run: bool = False,
+    relabel_blocker: Optional[Callable[[str], Optional[Tuple[str, str]]]] = None,
 ) -> Tuple[int, int, int]:
     """
     Process pending actions that are due for execution.
@@ -1312,6 +1341,7 @@ def execute_pending_actions(
         db_path (Path): Path to the SQLite database.
         client (DelugeRPCClient): An active Deluge RPC client instance.
         dry_run (bool): If True, only simulate the execution without actually making changes.
+        relabel_blocker (callable): Re-checks a due relabel's torrent before it is applied (see logic.pending_actions).
 
     Returns:
         Tuple of (successful_count, failed_count, skipped_count) from the
@@ -1387,6 +1417,7 @@ def execute_pending_actions(
         apply_relabel_callback=apply_relabel_callback,
         delete_file_callback=delete_file_callback,
         dry_run=dry_run,
+        relabel_blocker=relabel_blocker,
     )
 
 
@@ -1584,6 +1615,20 @@ def main() -> int:
         help="Actually hardlink donor files into stuck cross-seed torrents and force-recheck them under a download guard (see --repair-stuck-torrents). Runs on its own, without a scan.",
     )
 
+    # Library duplicate relabelling group (standalone)
+    duplicates_group = parser.add_argument_group("Library Duplicates")
+    duplicates_mode = duplicates_group.add_mutually_exclusive_group()
+    duplicates_mode.add_argument(
+        "--library-duplicates",
+        action="store_true",
+        help="Standalone dry run: preview relabelling torrents that duplicate a library file to '<label>.cross-seed', keeping one per file.",
+    )
+    duplicates_mode.add_argument(
+        "--apply-library-duplicates",
+        action="store_true",
+        help="Standalone: relabel torrents that duplicate a library file to '<label>.cross-seed', keeping one per file.",
+    )
+
     # Notification testing group
     notification_group = parser.add_argument_group("Notification Testing")
     notification_group.add_argument(
@@ -1616,8 +1661,10 @@ def main() -> int:
     args = parser.parse_args()
 
     tracker_cleanup = args.tracker_rejected_torrents or args.apply_tracker_rejected_removals
-    if tracker_cleanup and (args.repair_stuck_torrents or args.apply_stuck_repairs):
-        parser.error("tracker registration cleanup and stuck torrent repair cannot run together")
+    stuck_repair = args.repair_stuck_torrents or args.apply_stuck_repairs
+    library_duplicates = args.library_duplicates or args.apply_library_duplicates
+    if sum((tracker_cleanup, stuck_repair, library_duplicates)) > 1:
+        parser.error("tracker registration cleanup, stuck torrent repair and library duplicate relabelling cannot run together")
 
     _configure_logging(debug=args.debug, trace=args.trace)
     print_version_info()
@@ -1634,7 +1681,10 @@ def main() -> int:
         print_loaded_env_vars(config)
         return EXIT_OK
 
-    if args.repair_stuck_torrents or args.apply_stuck_repairs:
+    if library_duplicates:
+        return EXIT_OK if run_library_duplicates(config, apply=args.apply_library_duplicates) else EXIT_FAILURE
+
+    if stuck_repair:
         stats = run_stuck_repair(config, apply=args.apply_stuck_repairs)
         # Designed skips (lock held by another run, low free space) are still a
         # completed invocation; only an unreachable Deluge is a failure.
@@ -1801,30 +1851,46 @@ def main() -> int:
                         execute=args.execute_pending_actions,
                         dry_run=args.execute_pending_actions and not args.force,
                     )
+                contents = None
+                library = None
+                index_error = False
+                # A scan without the media check yields nothing to label, so only due relabels need the index.
+                if args.use_inodes and (not args.skip_media_check or args.execute_pending_actions):
+                    try:
+                        contents = load_torrent_contents(deluge_client, config)
+                        library = load_library_index(config)
+                    except ContentIndexError as exc:
+                        logger.error("Cannot read the Deluge inventory or the media library; no torrent will be labelled or relabelled: {}", exc)
+                        partial_failure = True
+                        index_error = True
                 # Labeling swallows its own exceptions and reports them in the
                 # returned stats; surface them as a partial failure.
-                labeling_stats = process_autoremove_labeling(
-                    client=deluge_client,
-                    scan_id=scan_id,
-                    db_path=config.sqlite_cache_path,
-                    dry_run=not args.apply_autoremove_labels,
-                    target_label_prefix=config.deluge_autoremove_label,
-                    relabel_delay_days=config.relabel_action_delay_days,
-                )
-                if (labeling_stats or {}).get("errors"):
-                    partial_failure = True
-
-                # Execute pending actions if requested
-                if args.execute_pending_actions:
-                    _, pending_failed, _ = execute_pending_actions(
+                if not index_error:
+                    labeling_stats = process_autoremove_labeling(
                         db_path=config.sqlite_cache_path,
-                        client=deluge_client,
-                        dry_run=not args.force,
+                        scan_id=scan_id,
+                        dry_run=not args.apply_autoremove_labels,
+                        target_label_prefix=config.deluge_autoremove_label,
+                        relabel_delay_days=config.relabel_action_delay_days,
+                        contents=contents,
+                        library=library,
+                        torrent_root=config.local_torrent_base_local_folder,
                     )
-                    if pending_failed:
+                    if (labeling_stats or {}).get("errors"):
                         partial_failure = True
-                    if not args.force:
-                        logger.info("Pending actions were only processed in dry-run mode. Use --force to actually apply changes.")
+
+                    # Execute pending actions if requested
+                    if args.execute_pending_actions:
+                        _, pending_failed, _ = execute_pending_actions(
+                            db_path=config.sqlite_cache_path,
+                            client=deluge_client,
+                            dry_run=not args.force,
+                            relabel_blocker=None if contents is None else _relabel_blocker(contents, library, config.deluge_autoremove_label),
+                        )
+                        if pending_failed:
+                            partial_failure = True
+                        if not args.force:
+                            logger.info("Pending actions were only processed in dry-run mode. Use --force to actually apply changes.")
 
             else:
                 logger.error(f"Failed to connect to Deluge for labeling. Skipping '{config.deluge_autoremove_label}' labeling.")

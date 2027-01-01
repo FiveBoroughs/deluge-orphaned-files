@@ -2,10 +2,9 @@
 """
 Smoke test for deluge_orphaned_files.logic.autoremove
 
-Creates a temporary SQLite DB with minimal schema and data, mocks a Deluge
-client to simulate cross-seed content groups, and runs process_autoremove_labeling
-in both dry-run and live modes to verify cross-seed coordination records pending
-actions for clone torrents.
+Creates a temporary SQLite DB with minimal schema and data, and runs
+process_autoremove_labeling in both dry-run and live modes (hash mode, no Deluge
+inventory) to verify the candidate torrent is queued exactly once.
 """
 
 from __future__ import annotations
@@ -62,36 +61,6 @@ def ensure_tmp_db(db_path: Path, scan_id: int) -> None:
         conn.commit()
 
 
-class _Core:
-    def get_torrents_status(self, _filter, _keys):
-        # Return mapping-like so iteration yields torrent_ids
-        return {"aaaa1111": {}, "bbbb2222": {}}
-
-    def get_torrent_status(self, tid, keys):
-        # Minimal fields used by the code
-        if tid == "aaaa1111":
-            return {
-                "name": "Movie.Title.2020.1080p.WEB-DL",
-                "label": "",
-                "state": "Seeding",
-                "files": [{"path": "Movies/Movie.Title.2020/Movie.Title.2020.mkv"}],
-            }
-        else:
-            # Cross-seed with same content path, has cross-seed style label
-            return {
-                "name": "Movie.Title.2020.720p.BluRay",
-                "label": "movies.cross-seed",
-                "state": "Seeding",
-                "files": [{"path": "Movies/Movie.Title.2020/Movie.Title.2020.mkv"}],
-            }
-
-
-class FakeDelugeClient:
-    def __init__(self):
-        self.connected = True
-        self.core = _Core()
-
-
 def main() -> int:
     # Ensure package root is importable when running from scripts/
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -109,9 +78,7 @@ def main() -> int:
         conn.execute("DELETE FROM pending_actions;")
         conn.commit()
 
-    client = FakeDelugeClient()
     stats_dry = process_autoremove_labeling(
-        client=client,
         scan_id=scan_id,
         db_path=db_path,
         dry_run=True,
@@ -121,14 +88,12 @@ def main() -> int:
 
     print("SMOKE_STATS_DRY:", stats_dry)
 
-    # Clear pending actions then run a live (non-dry) pass to ensure clones are queued
+    # Clear pending actions then run a live (non-dry) pass
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute("DELETE FROM pending_actions;")
         conn.commit()
 
-    client = FakeDelugeClient()
     stats_live = process_autoremove_labeling(
-        client=client,
         scan_id=scan_id,
         db_path=db_path,
         dry_run=False,
@@ -142,10 +107,10 @@ def main() -> int:
     print("SMOKE_STATS_LIVE:", stats_live)
     print("SMOKE_PENDING:", pending_rows)
 
-    # Expect at least one content group and both candidate + clone torrents queued
-    ok_stats = stats_dry.get("content_groups_found", 0) >= 1 and stats_dry.get("torrents_processed", 0) >= 2
-    hashes = {row[0] for row in pending_rows}
-    ok_pending = {"aaaa1111", "bbbb2222"}.issubset(hashes)
+    # Expect the candidate queued once, and nothing else
+    ok_stats = stats_dry.get("labels_applied", 0) == 1 and stats_live.get("errors", 1) == 0
+    hashes = [row[0] for row in pending_rows]
+    ok_pending = hashes == ["aaaa1111"]
     return 0 if ok_stats and ok_pending else 1
 
 

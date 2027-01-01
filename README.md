@@ -174,13 +174,14 @@ Available options:
 The Docker entrypoint is a small scheduler (`deluge_orphaned_files/scheduler.py`) that dispatches to the CLI:
 
 - **`CRON_SCHEDULE` unset** — one-shot: the CLI runs once with the container arguments and the container exits, exactly as before.
-- **`CRON_SCHEDULE` set** — daemon: the container stays running and executes the CLI once per cron fire. Arguments are still supplied as the container command.
+- **`CRON_SCHEDULE` set** — daemon: the container stays running and executes the CLI once per cron fire of the main schedule and of each `CRON_JOBS` entry. Arguments are still supplied as the container command.
 
 | Variable | Meaning |
 |---|---|
 | `CRON_SCHEDULE` | 5-field cron expression (`minute hour day month weekday`), evaluated in container local time (`TZ`). Empty/unset disables daemon mode. |
-| `RUN_ON_STARTUP` | `true` (default) also runs once immediately at container start; `false` waits for the first scheduled fire. |
-| `NOTIFY_ON_STARTUP` | `false` (default) suppresses the e-mail/Telegram report for that startup run (scheduler appends `--no-notify`); `true` reports startup runs too. |
+| `RUN_ON_STARTUP` | `true` (default) also runs every job once immediately at container start; `false` waits for the first scheduled fire of each job. |
+| `NOTIFY_ON_STARTUP` | `false` (default) suppresses the e-mail/Telegram report for the startup runs of every job (scheduler appends `--no-notify`); `true` reports them too. |
+| `CRON_JOBS` | Optional additional jobs, each `<cron> \| <CLI arguments>`, separated by `;` or newlines. Requires `CRON_SCHEDULE`. Example: `15 5 * * * \| --apply-tracker-rejected-removals ; 45 5 * * * \| --apply-stuck-repairs`. See below. |
 
 ```bash
 docker run -d --restart unless-stopped \
@@ -191,7 +192,16 @@ docker run -d --restart unless-stopped \
   --sqlite --no-progress --use-inodes --apply-autoremove-labels --execute-pending-actions --force
 ```
 
-Runs never overlap; a run that overruns its slot skips the missed fire rather than queueing a catch-up. A failed run is logged and the schedule continues. `docker stop` is handled cleanly (SIGTERM is forwarded to a running scan). A heartbeat file backs the image HEALTHCHECK while idling.
+Additional jobs go in `CRON_JOBS` (daemon mode only). Each entry is `<cron> | <CLI arguments>`; entries are separated by `;` or newlines, and the arguments use the same syntax as the container command. A quoted `;` inside arguments is not supported.
+
+```bash
+  -e CRON_SCHEDULE="0 2 * * *" \
+  -e CRON_JOBS="15 5 * * * | --apply-tracker-rejected-removals ; 45 5 * * * | --apply-stuck-repairs" \
+```
+
+Jobs run one at a time and never overlap. A job's next fire is computed only after its run finishes, so a job's own missed fires are skipped rather than queued. If another job's fire passed while a run was in progress, that job runs once afterwards. Jobs due at the same time run in configured order, main job first. `RUN_ON_STARTUP` and the quiet startup reports apply to every job; fires that pass during the startup runs are skipped. An invalid entry, or `CRON_JOBS` without `CRON_SCHEDULE`, stops startup with exit code 2. A mistyped CLI option is only noticed when its job runs: that run fails with exit code 2 and counts towards the healthcheck.
+
+A failed run is logged and the schedule continues. `docker stop` is handled cleanly (SIGTERM is forwarded to a running scan). A heartbeat file backs the image HEALTHCHECK while idling.
 
 
 #### Exit codes and container health
@@ -202,10 +212,10 @@ The CLI exits with a meaningful code (also in `--help`):
 |---|---|
 | 0 | Completed |
 | 1 | Failed (e.g. scan error, Deluge unreachable for stuck-torrent repair or tracker cleanup, test notification could not be sent) |
-| 2 | Usage/configuration error (the request cannot be served as asked, e.g. `--show-last` without `--sqlite`, test notification without its configuration) |
+| 2 | Usage/configuration error (the request cannot be served as asked, e.g. `--show-last` without `--sqlite`, test notification without its configuration, an invalid `CRON_JOBS` entry or `CRON_JOBS` without `CRON_SCHEDULE` at startup) |
 | 3 | Partial: scan saved, but a secondary step (autoremove labeling, pending actions, e-mail/Telegram report) failed |
 
-After every run the scheduler records the outcome (exit code, finish time, consecutive-failure streak) in a status file (`STATUS_PATH`, default `/tmp/delugeof-last-run.json`). The image HEALTHCHECK fails when the heartbeat is stale (>180s, scheduler stuck) **or** two consecutive runs have failed — so a nightly run that keeps erroring shows up as an unhealthy container instead of silently doing nothing. One transient failure does not trip it.
+After every run the scheduler records the outcome (exit code, finish time, consecutive-failure streak) of each job in a status file (`STATUS_PATH`, default `/tmp/delugeof-last-run.json`), which lists every job. The image HEALTHCHECK fails when the heartbeat is stale (>180s, scheduler stuck) **or** any single job has failed twice in a row — so a nightly run that keeps erroring shows up as an unhealthy container instead of silently doing nothing. One transient failure does not trip it.
 
 > **Log rotation:** the container logs every run to stdout (JSON-file driver by default). Cap it, e.g. Docker Compose `logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}` or the equivalent in your orchestrator, so years of nightly runs don't grow unbounded.
 
@@ -245,7 +255,7 @@ The command uses `APP_SQLITE_CACHE_PATH` (no `--sqlite` flag needed) and the exi
 
 Re-running the command does not restart the grace period: the queue keeps one pending action per infohash for the configured Deluge host and port. Once due, the command reads fresh status from Deluge. `Announce OK` or known ineligibility cancels the action; temporary, unknown, or unverifiable status leaves it pending. A still-eligible torrent with an exact terminal reply is removed **from Deluge only** (`remove_data=False`), without applying `othercat` or touching its local data. Logs show the matched reply, due time and outcome, but never the announce URL or credentials.
 
-The preview shows new and existing due times and what would happen to due actions, without changing the queue or Deluge. Schedule the apply command as a **separate invocation** from the normal orphan scan (for example, a separate scheduled container execution). It does not require `--force`, and normal `--execute-pending-actions` does not process tracker removals.
+The preview shows new and existing due times and what would happen to due actions, without changing the queue or Deluge. Schedule the apply command as its own `CRON_JOBS` entry (see Scheduled mode), separate from the normal orphan scan. It does not require `--force`, and normal `--execute-pending-actions` does not process tracker removals.
 Use one apply schedule per daemon and queue. Do not start a manual apply while
 that scheduled run is active.
 
@@ -262,7 +272,7 @@ Eligible torrents are paused, incomplete, labelled `cross-seed` or `*.cross-seed
 
 The verification recheck runs with all file priorities at 0, a positive `REPAIR_MAX_DOWNLOAD_SPEED_KIB` cap and auto-management off. The repair aborts if more than `REPAIR_DOWNLOAD_ABORT_MB` (1 MB) downloads, if the payload counter is lost or reset, or if Deluge no longer reports the guard settings. Torrents that verify 100% are resumed, then their backups are deleted; a cleanup error leaves the verified links and reports the remaining backup. Failed repairs restore the original files and recheck them once Deluge confirms the torrent is paused. If a pause cannot be confirmed, the links, backups and guard settings are left in place for manual recovery.
 
-Still-stuck torrents are reported only (attempts tracked in `stuck-repair-state.json`); no torrents are removed. A run is skipped below `REPAIR_MIN_FREE_GB` (10 GB) free space, and a lock prevents overlapping runs. In scheduled (daemon) mode, add the flags to the container command as a separate scheduled invocation or run them manually with `docker exec`.
+Still-stuck torrents are reported only (attempts tracked in `stuck-repair-state.json`); no torrents are removed. A run is skipped below `REPAIR_MIN_FREE_GB` (10 GB) free space, and a lock prevents overlapping runs. In scheduled (daemon) mode, schedule them as a `CRON_JOBS` entry (see Scheduled mode).
 
 #### Planning sidecar recovery (issue #3)
 
@@ -345,6 +355,39 @@ returning. Resume only at 100% with zero remaining bytes; remove the workspace
 only after verifying that no torrent retains its paths or inodes. The planner
 does none of those mutations. The existing download-free repair above is
 unchanged.
+
+### Auto-remove labelling
+
+`--apply-autoremove-labels` (with `--sqlite`) queues the disposal label for torrents whose content has left the media library. Queuing only records intent; `--execute-pending-actions --force` applies the relabel once `RELABEL_ACTION_DELAY_DAYS` have passed.
+
+With `--use-inodes`, every torrent that owns an orphaned file is queued, including torrents holding a renamed hardlink of it and torrents sharing a path with one that already carries the disposal label. A torrent is queued only when none of its files is in the library, so a pack with one needed episode stays. It is also left alone while the library has a separate file of exactly the same size as one of its files: that file is probably a copy, and if the copy is broken the torrent holds the only good one. Torrents with files outside the torrent folder, missing or truncated files, files in ignored subfolders, or still downloading are left alone. Missing files that the scan ignores anyway, such as a small `.nfo`, do not matter.
+
+When a queued relabel comes due, it is checked again. It is cancelled if the content is back in the library, or the torrent is gone or already labelled. It is kept waiting if the check cannot be verified.
+
+If Deluge or the library cannot be read completely after the scan was saved, nothing is queued or relabelled and the run exits with code 3.
+
+Without `--use-inodes`, only the torrent recorded for each orphaned file is queued, and due relabels are not rechecked.
+
+### Relabelling library duplicates
+
+Two standalone flags (no scan):
+
+```bash
+python -m deluge_orphaned_files.cli --library-duplicates         # preview only
+python -m deluge_orphaned_files.cli --apply-library-duplicates   # relabel
+```
+
+When several torrents hold the same library files and more than one has the base label Radarr or Sonarr watches, the extra ones get stuck in the import queue. These commands keep the base label on one torrent and give the others `<label>.cross-seed`. Matching is by hardlink, never by name or size.
+
+The kept torrent is chosen in this order: not blocked in an import queue; stored in the main download folder (the torrent folder with the same name as the library folder); longest seeding time; lowest hash. A group with a torrent that Radarr or Sonarr is still handling is left alone.
+
+The commands never add a base label, never change the disposal label or other labels, and delete nothing. For each torrent they relabel, they turn off Deluge's move-on-completion. The `.cross-seed` labels must already exist in Deluge.
+
+Required settings:
+- `LIBRARY_LABELS`: maps each Deluge label to its top-level folder in the media library, e.g. `moviecat=movies,tvcat=tv`.
+- `RADARR_URL`, `RADARR_API_KEY`, `SONARR_URL`, `SONARR_API_KEY`: both apps are required. If either queue cannot be read completely, nothing changes.
+
+Both commands exit 0 on success, 1 if they could not complete, and 2 if a setting is invalid, such as a malformed `LIBRARY_LABELS` or one that maps to `DELUGE_AUTOREMOVE_LABEL`.
 
 ## Output Format
 

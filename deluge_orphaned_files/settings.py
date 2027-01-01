@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from loguru import logger
 from pydantic import (
@@ -30,6 +30,33 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 __all__ = ["AppConfig", "load_config"]
+
+
+def _parse_library_labels(raw: Optional[str]) -> Dict[str, str]:
+    """Parse LIBRARY_LABELS (comma-separated ``label=folder`` pairs) into a label-to-folder mapping.
+
+    Blank or unset gives an empty mapping. Labels are unique and must not end in ``.cross-seed``;
+    each folder is one folder name in the media library.
+
+    Raises:
+        ValueError: On an empty or malformed entry, a repeated label, or an invalid label or folder.
+    """
+    if not raw or not raw.strip():
+        return {}
+    labels: Dict[str, str] = {}
+    for entry in raw.split(","):
+        label, sep, folder = entry.partition("=")
+        label, folder = label.strip(), folder.strip()
+        if not sep or not label or not folder or "=" in folder:
+            raise ValueError(f"LIBRARY_LABELS entry must be label=folder, got {entry.strip()!r}")
+        if label.endswith(".cross-seed"):
+            raise ValueError(f"LIBRARY_LABELS label must not end in .cross-seed: {label!r}")
+        if label in labels:
+            raise ValueError(f"LIBRARY_LABELS repeats label {label!r}")
+        if "/" in folder or "\\" in folder or folder in (".", ".."):
+            raise ValueError(f"LIBRARY_LABELS folder must be a single folder name: {folder!r}")
+        labels[label] = folder
+    return labels
 
 
 class AppConfig(BaseSettings):  # noqa: C901 – long but mostly field declarations
@@ -64,6 +91,11 @@ class AppConfig(BaseSettings):  # noqa: C901 – long but mostly field declarati
         telegram_bot_token: Telegram bot API token.
         telegram_chat_id: Telegram chat ID for notifications.
         deluge_autoremove_label: Label used by Deluge autoremove plugin.
+        radarr_url: Radarr base URL, used by the library duplicate cleanup.
+        radarr_api_key: Radarr API key, used by the library duplicate cleanup.
+        sonarr_url: Sonarr base URL, used by the library duplicate cleanup.
+        sonarr_api_key: Sonarr API key, used by the library duplicate cleanup.
+        library_labels: Base label to media library folder, parsed from LIBRARY_LABELS.
         extensions_blacklist: List of file extensions to ignore.
         local_subfolders_blacklist: List of subfolders to ignore.
     """
@@ -125,6 +157,14 @@ class AppConfig(BaseSettings):  # noqa: C901 – long but mostly field declarati
 
     # Misc
     deluge_autoremove_label: str = Field(default="othercat", alias="DELUGE_AUTOREMOVE_LABEL")
+
+    # Library duplicate cleanup (logic/library_duplicates.py)
+    radarr_url: Optional[str] = Field(default=None, alias="RADARR_URL")
+    radarr_api_key: Optional[str] = Field(default=None, alias="RADARR_API_KEY")
+    sonarr_url: Optional[str] = Field(default=None, alias="SONARR_URL")
+    sonarr_api_key: Optional[str] = Field(default=None, alias="SONARR_API_KEY")
+    raw_library_labels_str: Optional[str] = Field(default=None, alias="LIBRARY_LABELS")
+    library_labels: Dict[str, str] = Field(default_factory=dict, alias="_INTERNAL_LIBRARY_LABELS")
 
     # Shadow fields for list parsing
     raw_extensions_blacklist_str: Optional[str] = Field(default=None, alias="EXTENSIONS_BLACKLIST")
@@ -212,6 +252,13 @@ class AppConfig(BaseSettings):  # noqa: C901 – long but mostly field declarati
         # SMTP recipients
         if self.raw_smtp_to_str:
             self.smtp_to_addrs = [addr.strip() for addr in self.raw_smtp_to_str.split(",") if addr.strip()]
+
+        self.library_labels = _parse_library_labels(self.raw_library_labels_str)
+        autoremove = self.deluge_autoremove_label.casefold()
+        for base in self.library_labels:
+            for label in (base, base + ".cross-seed"):
+                if label.casefold() == autoremove:
+                    raise ValueError(f"LIBRARY_LABELS label {label!r} collides with DELUGE_AUTOREMOVE_LABEL {self.deluge_autoremove_label!r}")
 
         if self.autoremove_min_consecutive_scans < 1:
             logger.warning(

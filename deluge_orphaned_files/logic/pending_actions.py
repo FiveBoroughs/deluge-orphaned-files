@@ -169,6 +169,20 @@ def get_pending_tracker_removals(db_path: Path, daemon_key: str) -> dict[str, Pe
         return {row[1]: PendingTrackerRemoval(*row) for row in rows}
 
 
+def get_pending_relabel_torrent_ids(db_path: Path) -> set[str]:
+    """Return torrent ids that already have a relabel waiting, so labelling does not queue them again.
+
+    Matches the same spellings as get_actions_due_for_execution, including legacy ones ("label as ...").
+    """
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        rows = conn.execute(
+            """SELECT DISTINCT torrent_id FROM pending_actions
+            WHERE (LOWER(TRIM(proposed_action)) LIKE 'relabel%' OR LOWER(TRIM(proposed_action)) LIKE 'label%')
+                AND status = 'pending' AND torrent_id IS NOT NULL"""
+        )
+        return {row[0] for row in rows}
+
+
 def register_tracker_removal(
     db_path: Path,
     daemon_key: str,
@@ -710,6 +724,7 @@ def execute_pending_actions(
     apply_relabel_callback: callable,
     delete_file_callback: callable,
     dry_run: bool = False,
+    relabel_blocker: Optional[Callable[[str], Optional[Tuple[str, str]]]] = None,
 ) -> Tuple[int, int, int]:
     """Execute all pending actions that are due.
 
@@ -723,6 +738,8 @@ def execute_pending_actions(
         apply_relabel_callback: Callback function for relabeling, takes (file_path, action_params)
         delete_file_callback: Callback function for deletion, takes (file_path)
         dry_run: If True, only simulate action execution
+        relabel_blocker: Re-checks a due relabel's torrent id before it is marked ready. Returns None to
+            apply it, ("cancel", reason) to cancel it, or ("hold", reason) to leave it pending for a later run.
 
     Returns:
         Tuple of (successful_count, failed_count, skipped_count)
@@ -744,6 +761,7 @@ def execute_pending_actions(
     successful_count = 0
     failed_count = 0
     skipped_count = 0
+    relabelled_torrents: set[str] = set()
 
     # Execute each action
     for action in pending_actions:
@@ -768,6 +786,23 @@ def execute_pending_actions(
             except KeyError:
                 action_type = ActionType.UNKNOWN
         action_params = action["action_params"]
+        torrent_hash = action["torrent_hash"]
+
+        if action_type == ActionType.RELABEL and torrent_hash:
+            if torrent_hash in relabelled_torrents:
+                verdict = ("cancel", "another relabel for this torrent already ran in this run")
+            else:
+                verdict = relabel_blocker(torrent_hash) if relabel_blocker else None
+            if verdict is not None:
+                outcome, reason = verdict
+                if dry_run:
+                    logger.info(f"[DRY RUN] Would {outcome} label action for {file_path}: {reason}")
+                elif outcome == "cancel":
+                    update_action_status(db_path, action_id, ActionStatus.CANCELLED, reason)
+                else:
+                    logger.info(f"Holding label action for {file_path}: {reason}")
+                skipped_count += 1
+                continue
 
         try:
             # First mark the action as ready
@@ -809,6 +844,7 @@ def execute_pending_actions(
                     if success_flag:
                         update_action_status(db_path, action_id, ActionStatus.COMPLETED)
                         successful_count += 1
+                        relabelled_torrents.add(torrent_hash)
                     else:
                         if reason == "not_found":
                             # Torrent no longer exists; cancel further retries.
