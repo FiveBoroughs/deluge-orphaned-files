@@ -277,13 +277,16 @@ def test_dispatch_notifications_respects_no_notify(cli, config, monkeypatch):
     can map a failed send to the partial-failure exit code.
     """
     sent = {"email": 0, "telegram": 0}
+    bodies = {}
 
     def _send_email(**kw):
         sent["email"] += 1
+        bodies["email"] = kw["report_body"]
         return True
 
     def _send_telegram(**kw):
         sent["telegram"] += 1
+        bodies["telegram"] = kw["report_body"]
         return True
 
     monkeypatch.setattr(cli, "send_scan_report", _send_email)
@@ -300,14 +303,15 @@ def test_dispatch_notifications_respects_no_notify(cli, config, monkeypatch):
     }.items():
         setattr(config, attr, value)
 
-    assert cli._dispatch_notifications(config=config, scan_id=1, no_notify=True) is True
+    assert cli._dispatch_notifications(config=config, scan_id=1, no_notify=True, review="review") is True
     assert sent == {"email": 0, "telegram": 0}
 
-    assert cli._dispatch_notifications(config=config, scan_id=1, no_notify=False) is True
+    assert cli._dispatch_notifications(config=config, scan_id=1, no_notify=False, review="review") is True
     assert sent == {"email": 1, "telegram": 1}
+    assert bodies == {"email": "review\n\nreport body", "telegram": "review"}
 
     monkeypatch.setattr(cli, "send_telegram_report", lambda **kw: False)
-    assert cli._dispatch_notifications(config=config, scan_id=1, no_notify=False) is False
+    assert cli._dispatch_notifications(config=config, scan_id=1, no_notify=False, review="review") is False
 
 
 def _run_main(cli, config, monkeypatch, argv):

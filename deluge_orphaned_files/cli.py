@@ -40,6 +40,7 @@ from .notifications.report_formatter import (
     format_scan_results as _format_scan_results,
 )
 from .notifications.emailer import send_scan_report
+from .notifications.leaving_review import build_leaving_review
 from .notifications.telegram_notifier import send_scan_report as send_telegram_report
 from . import __version__
 
@@ -1429,8 +1430,11 @@ EXIT_USAGE = 2  # cannot run as asked (flag combination / missing configuration)
 EXIT_PARTIAL = 3  # primary work saved, but a secondary step (labeling, notification) failed
 
 
-def _dispatch_notifications(*, config: AppConfig, scan_id: int, no_notify: bool) -> bool:
+def _dispatch_notifications(*, config: AppConfig, scan_id: int, no_notify: bool, review: str) -> bool:
     """Send the scan report via e-mail and/or Telegram, unless suppressed.
+
+    The e-mail carries *review* followed by the full file list. Telegram gets *review* only: the
+    full list runs to dozens of messages there.
 
     ``--no-notify`` (appended by the scheduler for startup runs) silences both
     channels for this run; the report is not formatted at all in that case.
@@ -1448,7 +1452,7 @@ def _dispatch_notifications(*, config: AppConfig, scan_id: int, no_notify: bool)
     # Send e-mail notification if SMTP is configured and we have a valid scan_id
     if scan_id > 0 and config.smtp_host and config.smtp_username and config.smtp_password and config.smtp_from_addr and config.smtp_to_addrs:
         logger.info("Preparing e-mail report …")
-        report_body = _format_scan_results(config.sqlite_cache_path, scan_id=scan_id)
+        report_body = f"{review}\n\n{_format_scan_results(config.sqlite_cache_path, scan_id=scan_id)}"
         all_ok = (
             send_scan_report(
                 smtp_host=config.smtp_host,
@@ -1467,12 +1471,11 @@ def _dispatch_notifications(*, config: AppConfig, scan_id: int, no_notify: bool)
 
     # Telegram notification
     if scan_id > 0 and config.telegram_bot_token and config.telegram_chat_id:
-        report_body = _format_scan_results(config.sqlite_cache_path, scan_id=scan_id)
         all_ok = (
             send_telegram_report(
                 bot_token=config.telegram_bot_token,
                 chat_id=config.telegram_chat_id,
-                report_body=report_body,
+                report_body=review,
             )
             and all_ok
         )
@@ -1789,6 +1792,7 @@ def main() -> int:
         return EXIT_OK
 
     partial_failure = False
+    contents = None
 
     # Run the scan using the storage mode chosen by the user (--sqlite flag)
     try:
@@ -1851,7 +1855,6 @@ def main() -> int:
                         execute=args.execute_pending_actions,
                         dry_run=args.execute_pending_actions and not args.force,
                     )
-                contents = None
                 library = None
                 index_error = False
                 # A scan without the media check yields nothing to label, so only due relabels need the index.
@@ -1922,14 +1925,15 @@ def main() -> int:
         logger.info(f"Scan results saved to {config.output_file}")
         logger.info("Deletion processing (--force) is only available with --sqlite mode.")
 
-    if not _dispatch_notifications(config=config, scan_id=scan_id, no_notify=args.no_notify):
+    review = build_leaving_review(config.sqlite_cache_path, config, scan_id=scan_id, contents=contents) if scan_id > 0 else ""
+    if not _dispatch_notifications(config=config, scan_id=scan_id, no_notify=args.no_notify, review=review):
         partial_failure = True
 
     # Only show the formatted table from the database when using SQLite mode
     if scan_id > 0:
         try:
             summary_table = _format_scan_results(config.sqlite_cache_path, scan_id=scan_id)
-            logger.info("\n{}", summary_table)
+            logger.info("\n{}\n\n{}", review, summary_table)
         except Exception as exc:  # noqa: BLE001
             logger.error("Failed to generate console summary table: {}", exc)
 

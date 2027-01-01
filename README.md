@@ -368,6 +368,19 @@ If Deluge or the library cannot be read completely after the scan was saved, not
 
 Without `--use-inodes`, only the torrent recorded for each orphaned file is queued, and due relabels are not rechecked.
 
+### The scan report
+
+The report starts with the torrents waiting for a relabel, one line per film or episode, with the reason and the date. Use it to rescue something before its date.
+
+- **Check these:** nothing confirms that the library can do without the torrent. Radarr or Sonarr still wants the release and has no file, does not recognise it, or could not be asked.
+- **New in this scan** and **Already waiting:** the library has another version, or the film or episode is no longer monitored and has no file.
+
+Reasons need the settings listed under [Relabelling library duplicates](#relabelling-library-duplicates). Without them, every torrent is listed under "Check these". The report never changes the queue.
+
+It ends with the number of files in the torrent folder that no torrent uses, and how many of them are marked for deletion.
+
+Telegram gets this part only. The e-mail and the log also hold the full file list.
+
 ### Relabelling library duplicates
 
 Two standalone flags (no scan):
